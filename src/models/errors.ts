@@ -17,80 +17,13 @@ const SENSITIVE_PARAM_KEYS = new Set([
   'retype',
   'token',
   'lgtoken',
+  'logintoken',
   'centralauthtoken',
   'oldpassword',
   'newpassword',
   'mailpassword',
 ])
-const SENSITIVE_HEADER_KEYS = new Set([
-  'cookie',
-  'set-cookie',
-  'authorization',
-  'proxy-authorization',
-  'user-agent',
-  'api-user-agent',
-  'x-api-key',
-  'x-csrf-token',
-])
 const REDACTED_VALUE = '[REDACTED]'
-
-const hasSensitiveHeader = (headers: unknown): boolean => {
-  if (!headers) return false
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    let found = false
-    headers.forEach((_, key) => {
-      if (SENSITIVE_HEADER_KEYS.has(key.toLowerCase())) found = true
-    })
-    return found
-  }
-  if (Array.isArray(headers)) {
-    return headers.some(
-      (entry) =>
-        Array.isArray(entry) &&
-        SENSITIVE_HEADER_KEYS.has(String(entry[0]).toLowerCase())
-    )
-  }
-  if (typeof headers === 'object') {
-    return Object.keys(headers as Record<string, unknown>).some((key) =>
-      SENSITIVE_HEADER_KEYS.has(key.toLowerCase())
-    )
-  }
-  return false
-}
-
-const redactSensitiveHeaders = (headers: unknown): unknown => {
-  if (!hasSensitiveHeader(headers)) return headers
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    const cloned = new Headers()
-    headers.forEach((value, key) => {
-      cloned.append(
-        key,
-        SENSITIVE_HEADER_KEYS.has(key.toLowerCase()) ? REDACTED_VALUE : value
-      )
-    })
-    return cloned
-  }
-  if (Array.isArray(headers)) {
-    return headers.map((entry) => {
-      if (
-        Array.isArray(entry) &&
-        SENSITIVE_HEADER_KEYS.has(String(entry[0]).toLowerCase())
-      ) {
-        return [entry[0], REDACTED_VALUE]
-      }
-      return entry
-    })
-  }
-  const cloned: Record<string, unknown> = {
-    ...(headers as Record<string, unknown>),
-  }
-  for (const key of Object.keys(cloned)) {
-    if (SENSITIVE_HEADER_KEYS.has(key.toLowerCase())) {
-      cloned[key] = REDACTED_VALUE
-    }
-  }
-  return cloned
-}
 
 const hasSensitiveUrl = (url: unknown): boolean => {
   if (typeof url !== 'string') return false
@@ -135,50 +68,6 @@ const redactSensitiveUrl = (url: unknown): unknown => {
     const qs = params.toString()
     return `${base}${qs ? `?${qs}` : ''}${hash}`
   }
-}
-
-const redactRawResponse = (raw: unknown): unknown => {
-  if (!raw || typeof raw !== 'object') return raw
-  const res = raw as {
-    status?: unknown
-    statusText?: unknown
-    ok?: unknown
-    url?: unknown
-    headers?: unknown
-  }
-  if (!hasSensitiveHeader(res.headers) && !hasSensitiveUrl(res.url)) return raw
-  return {
-    status: res.status,
-    statusText: res.statusText,
-    ok: res.ok,
-    url: redactSensitiveUrl(res.url),
-    headers: redactSensitiveHeaders(res.headers),
-  }
-}
-
-const redactResponse = (res: Record<PropertyKey, unknown>) => {
-  const rawRes = res.rawResponse as
-    | { headers?: unknown; url?: unknown }
-    | undefined
-  if (
-    !hasSensitiveHeader(res.headers) &&
-    !hasSensitiveUrl(res.url) &&
-    !hasSensitiveHeader(rawRes?.headers) &&
-    !hasSensitiveUrl(rawRes?.url)
-  ) {
-    return res
-  }
-  const cloned: Record<PropertyKey, unknown> = { ...res }
-  if (res.headers !== undefined) {
-    cloned.headers = redactSensitiveHeaders(res.headers)
-  }
-  if (res.url !== undefined) {
-    cloned.url = redactSensitiveUrl(res.url)
-  }
-  if (res.rawResponse !== undefined) {
-    cloned.rawResponse = redactRawResponse(res.rawResponse)
-  }
-  return cloned
 }
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
@@ -325,16 +214,12 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   if (req.query !== undefined) {
     request.query = redactSensitiveContainer(req.query)
   }
-  if (req.headers !== undefined) {
-    request.headers = redactSensitiveHeaders(req.headers)
-  }
   if (req.url !== undefined) {
     request.url = redactSensitiveUrl(req.url)
   }
 
   const sanitized = Object.create(Object.getPrototypeOf(ctx))
   for (const key of Reflect.ownKeys(ctx)) {
-    if (key === 'app') continue
     let value: unknown
     try {
       value = ctx[key]
@@ -345,54 +230,29 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   }
   sanitized.request = request
   sanitized.rawRequest = undefined
-  if (sanitized.rawResponse !== undefined) {
-    sanitized.rawResponse = redactRawResponse(sanitized.rawResponse)
-  }
   if ('url' in sanitized) sanitized.url = request.url
   if ('body' in sanitized) sanitized.body = request.body
   if ('query' in sanitized) sanitized.query = request.query
-  if ('headers' in sanitized) {
-    sanitized.headers = redactSensitiveHeaders(sanitized.headers)
-  }
-  if (sanitized.response && typeof sanitized.response === 'object') {
-    sanitized.response = redactResponse(
-      sanitized.response as Record<PropertyKey, unknown>
-    )
-  }
   return sanitized
 }
 
 const isSensitiveContext = (value: unknown): boolean => {
   if (!value || typeof value !== 'object') return false
-  const ctx = value as {
-    url?: unknown
-    request?: Record<string, unknown>
-    response?: { headers?: unknown; url?: unknown }
-    rawResponse?: unknown
-  }
+  const ctx = value as { url?: unknown; request?: Record<string, unknown> }
   const req = ctx.request
   if (!req || typeof req !== 'object') return false
-  const rawRes = ctx.rawResponse as
-    | { headers?: unknown; url?: unknown }
-    | undefined
   return (
     hasSensitiveKey(req.body) ||
     hasSensitiveKey(req.query) ||
-    hasSensitiveHeader(req.headers) ||
     hasSensitiveUrl(req.url) ||
-    hasSensitiveUrl(ctx.url) ||
-    req.rawRequest !== undefined ||
-    hasSensitiveHeader(ctx.response?.headers) ||
-    hasSensitiveUrl(ctx.response?.url) ||
-    hasSensitiveHeader(rawRes?.headers) ||
-    hasSensitiveUrl(rawRes?.url) ||
-    'app' in ctx
+    hasSensitiveUrl(ctx.url)
   )
 }
 
 /**
- * Strip credentials, tokens, cookies, and identifying headers from an error
- * cause or a thrown error.
+ * Strip credential params (passwords, tokens) from an error cause or a thrown
+ * error. Headers such as Cookie are kept intact and hidden from output by
+ * `hideErrorDetails` instead.
  * - Fexios context: returns a redacted copy.
  * - Error carrying a Fexios `context` (e.g. FexiosError on network failure):
  *   redacts that context in place and returns the same error.
@@ -407,24 +267,11 @@ export const sanitizeErrorCause = <T>(
   visited.add(cause)
 
   if (cause instanceof Error) {
-    const holder = cause as Error & {
-      context?: unknown
-      response?: unknown
-      rawResponse?: unknown
-      cause?: unknown
-    }
+    const holder = cause as Error & { context?: unknown; cause?: unknown }
     if (isSensitiveContext(holder.context)) {
       holder.context = redactContext(
         holder.context as Record<PropertyKey, unknown>
       )
-    }
-    if (holder.response && typeof holder.response === 'object') {
-      holder.response = redactResponse(
-        holder.response as Record<PropertyKey, unknown>
-      )
-    }
-    if ('rawResponse' in holder && holder.rawResponse !== undefined) {
-      holder.rawResponse = redactRawResponse(holder.rawResponse)
     }
     if (holder.cause !== undefined) {
       const sanitizedCause = sanitizeErrorCause(holder.cause, visited)
@@ -442,6 +289,54 @@ export const sanitizeErrorCause = <T>(
   return redactContext(cause as Record<PropertyKey, unknown>) as T
 }
 
+// Request/response details stay readable on errors (err.context, err.response,
+// err.cause) but are kept out of console and JSON output: they carry Cookie,
+// Authorization and Set-Cookie headers. Hide them, do not redact them, so a
+// deliberate read still works for debugging.
+const HIDDEN_ERROR_KEYS = ['context', 'response', 'cause'] as const
+const INSPECT_CUSTOM: unique symbol = Symbol.for(
+  'nodejs.util.inspect.custom'
+) as any
+
+/**
+ * Make request/response-carrying properties of an error non-enumerable,
+ * so `console.log(err)` and `JSON.stringify(err)` skip them.
+ * @internal
+ */
+export const hideErrorDetails = <T>(err: T): T => {
+  if (!(err instanceof Error)) return err
+  for (const key of HIDDEN_ERROR_KEYS) {
+    const desc = Object.getOwnPropertyDescriptor(err, key)
+    if (desc?.enumerable) {
+      Object.defineProperty(err, key, { ...desc, enumerable: false })
+    }
+  }
+  return err
+}
+
+const summarizeContext = (ctx: any) => ({
+  method: ctx?.request?.method,
+  url: ctx?.request?.url,
+  status: ctx?.response?.status ?? ctx?.rawResponse?.status,
+})
+
+// Node prints `cause` even when it is non-enumerable, so a Fexios context
+// cause is shown as a summary. Must stay a prototype method: Object.assign
+// below would copy an own-property hook and recurse.
+function inspectWithContextSummary(this: Error & { cause?: unknown }) {
+  const { cause } = this
+  if (!cause || typeof cause !== 'object' || cause instanceof Error) return this
+  const shown = Object.assign(new Error(this.message), this)
+  shown.stack = this.stack
+  Object.defineProperty(shown, 'cause', {
+    value: summarizeContext(cause),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  })
+  return shown
+}
+
 /**
  * SDK-level behavioral error (e.g., exhausted token retries, login failures,
  * or invalid REST endpoint/path configuration).
@@ -456,7 +351,11 @@ export class WikiSaikouError extends Error {
     cause?: unknown
   ) {
     super(message)
-    this.cause = sanitizeErrorCause(cause)
+    this.cause = hideErrorDetails(sanitizeErrorCause(cause))
+    hideErrorDetails(this)
+  }
+  [INSPECT_CUSTOM]() {
+    return inspectWithContextSummary.call(this)
   }
   static is(
     data?: unknown,
@@ -483,7 +382,8 @@ export class MediaWikiApiError extends Error {
     cause?: FexiosFinalContext
   ) {
     super()
-    this.cause = sanitizeErrorCause(cause)
+    this.cause = hideErrorDetails(sanitizeErrorCause(cause))
+    hideErrorDetails(this)
     this.errors = MediaWikiApiError.normalizeErrors(errors)
     this.message = this.errors
       .map((error) => error.text)
@@ -504,6 +404,9 @@ export class MediaWikiApiError extends Error {
   }
   toString() {
     return `[${this.name} ${this.code}]`
+  }
+  [INSPECT_CUSTOM]() {
+    return inspectWithContextSummary.call(this)
   }
   static is(data?: unknown): data is MediaWikiApiError {
     return data instanceof this

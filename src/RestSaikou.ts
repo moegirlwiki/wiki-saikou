@@ -9,6 +9,7 @@ import type { RetryDelayOption, ShouldRetryOption } from './internals/backoff.js
 import { inferMediaWikiEndpoint } from './internals/params.js'
 import { runWithRetryAndAbort } from './internals/retry.js'
 import {
+  hideErrorDetails,
   sanitizeErrorCause,
   WikiSaikouError,
   WikiSaikouErrorCode,
@@ -132,7 +133,7 @@ export class MediaWikiRestApi {
         execute: (opts) => this.http.request<T>({ ...opts, url, method }),
       })
     } catch (err) {
-      throw sanitizeErrorCause(err)
+      throw hideErrorDetails(sanitizeErrorCause(err))
     }
   }
 

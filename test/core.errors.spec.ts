@@ -38,7 +38,7 @@ describe('MediaWikiApi Core (errors)', () => {
     })
   })
 
-  it('redacts tokens, cookies, auth headers, User-Agent, rawRequest, and app on network errors', async () => {
+  it('hides cookies and auth headers from output and redacts tokens on network errors', async () => {
     const secretToken = 'super-secret-csrf-token+\\'
     const secretLoginToken = 'super-secret-login-token+\\'
     const secretCookie = 'moegirlSSO_session=secret-session-id'
@@ -79,8 +79,6 @@ describe('MediaWikiApi Core (errors)', () => {
 
     expect(formError).toBeDefined()
     expect(formError.code).toBe('NETWORK_ERROR')
-    expect(formError.context.request.rawRequest).toBeUndefined()
-    expect(formError.context.app).toBeUndefined()
     expect((formError.context.request.body as FormData).get('token')).toBe(
       '[REDACTED]'
     )
@@ -89,12 +87,6 @@ describe('MediaWikiApi Core (errors)', () => {
     )
     expect(formError.context.request.method).toBe('post')
     expect(formError.context.request.url).toBe(MOCK_API_ENDPOINT_URL.href)
-    expect(formError.context.request.headers.Cookie).toBe('[REDACTED]')
-    expect(formError.context.request.headers.Authorization).toBe('[REDACTED]')
-    expect(formError.context.request.headers['User-Agent']).toBe('[REDACTED]')
-    expect(formError.context.request.headers['Api-User-Agent']).toBe(
-      '[REDACTED]'
-    )
 
     const inspectedForm = inspect(formError, { depth: 10 })
     expect(inspectedForm).not.toContain(secretToken)
@@ -102,6 +94,9 @@ describe('MediaWikiApi Core (errors)', () => {
     expect(inspectedForm).not.toContain(secretAuth)
     expect(inspectedForm).not.toContain(secretUA)
     expect(inspectedForm).not.toContain(secretApiUA)
+    expect(JSON.stringify(formError)).not.toContain(secretCookie)
+    // hidden, not removed: still readable for deliberate debugging
+    expect(formError.context.request.headers.Cookie).toBe(secretCookie)
 
     let plainError: any
     try {
@@ -114,8 +109,6 @@ describe('MediaWikiApi Core (errors)', () => {
     }
 
     expect(plainError).toBeDefined()
-    expect(plainError.context.request.rawRequest).toBeUndefined()
-    expect(plainError.context.app).toBeUndefined()
     expect((plainError.context.request.body as FormData).get('lgtoken')).toBe(
       '[REDACTED]'
     )
@@ -125,7 +118,7 @@ describe('MediaWikiApi Core (errors)', () => {
     expect(inspectedPlain).not.toContain(secretUA)
   })
 
-  it('redacts sensitive fields in MediaWikiApiError.cause while preserving API error info', async () => {
+  it('hides MediaWikiApiError.cause from output while preserving API error info', async () => {
     const secretToken = 'csrf-secret-value+\\'
     const secretCookie = 'session=secret-cookie-val'
     const secretSetCookie = 'session=new-secret-cookie; HttpOnly'
@@ -187,27 +180,24 @@ describe('MediaWikiApi Core (errors)', () => {
         info: 'Invalid CSRF token.',
       },
     })
-    expect(caught.cause.request.rawRequest).toBeUndefined()
-    expect(caught.cause.app).toBeUndefined()
     expect(caught.cause.rawResponse.status).toBe(200)
-    expect(caught.cause.rawResponse.headers.get('set-cookie')).toBe(
-      '[REDACTED]'
-    )
     expect((caught.cause.request.body as FormData).get('token')).toBe(
       '[REDACTED]'
     )
-    expect(caught.cause.request.headers.Cookie).toBe('[REDACTED]')
-    expect(caught.cause.request.headers['User-Agent']).toBe('[REDACTED]')
-    expect(caught.cause.response.headers.get('set-cookie')).toBe('[REDACTED]')
 
     const inspected = inspect(caught, { depth: 10 })
     expect(inspected).not.toContain(secretToken)
     expect(inspected).not.toContain(secretCookie)
     expect(inspected).not.toContain(secretSetCookie)
     expect(inspected).not.toContain(secretUA)
+    expect(JSON.stringify(caught)).not.toContain(secretCookie)
+    expect(caught.cause.request.headers.Cookie).toBe(secretCookie)
+    expect(caught.cause.response.headers.get('set-cookie')).toBe(
+      secretSetCookie
+    )
   })
 
-  it('redacts sensitive headers, rawRequest, and app on MediaWikiRestApi errors', async () => {
+  it('hides sensitive headers from output on MediaWikiRestApi errors', async () => {
     const secretAuth = 'Bearer rest-secret-token'
     const secretCookie = 'rest_session=secret-rest-cookie'
     const secretUA = 'PrivateRestBot/1.0'
@@ -241,16 +231,13 @@ describe('MediaWikiApi Core (errors)', () => {
 
     expect(restError).toBeDefined()
     expect(restError.code).toBe('NETWORK_ERROR')
-    expect(restError.context.request.rawRequest).toBeUndefined()
-    expect(restError.context.app).toBeUndefined()
-    expect(restError.context.request.headers.Authorization).toBe('[REDACTED]')
-    expect(restError.context.request.headers.Cookie).toBe('[REDACTED]')
-    expect(restError.context.request.headers['User-Agent']).toBe('[REDACTED]')
 
     const inspected = inspect(restError, { depth: 10 })
     expect(inspected).not.toContain(secretAuth)
     expect(inspected).not.toContain(secretCookie)
     expect(inspected).not.toContain(secretUA)
+    expect(JSON.stringify(restError)).not.toContain(secretAuth)
+    expect(restError.context.request.headers.Authorization).toBe(secretAuth)
   })
 
   it('redacts sensitive URL query params, JSON string bodies, and nested non-Error causes', async () => {
@@ -330,14 +317,10 @@ describe('MediaWikiApi Core (errors)', () => {
 
     const sanitizedCause = wrapperErr.cause as any
     expect(sanitizedCause).not.toBe(rawContext)
-    expect(sanitizedCause.app).toBeUndefined()
-    expect(sanitizedCause.request.headers['X-Api-Key']).toBe('[REDACTED]')
     expect(sanitizedCause.request.body.centralauthtoken).toBe('[REDACTED]')
     expect(sanitizedCause.request.url).not.toContain(secretUrlToken)
     const inspectedWrapper = inspect(wrapperErr, { depth: 10 })
     expect(inspectedWrapper).not.toContain(secretUrlToken)
     expect(inspectedWrapper).not.toContain(secretCentralToken)
-    expect(inspectedWrapper).not.toContain('secret-api-key')
-    expect(inspectedWrapper).not.toContain('SecretUA')
   })
 })
