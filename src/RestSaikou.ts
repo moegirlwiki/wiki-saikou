@@ -123,18 +123,19 @@ export class MediaWikiRestApi {
       ? finalPath
       : finalPath.replace(/^\//, '')
 
-    try {
-      return await runWithRetryAndAbort({
-        options: restOptions,
-        baseFetch: this.http.baseConfigs.fetch,
-        signal,
-        abortController,
-        retryPolicy: { retry, retryDelay, onRetry, shouldRetry },
-        execute: (opts) => this.http.request<T>({ ...opts, url, method }),
-      })
-    } catch (err) {
-      throw hideErrorDetails(sanitizeErrorCause(err))
-    }
+    return runWithRetryAndAbort({
+      options: restOptions,
+      baseFetch: this.http.baseConfigs.fetch,
+      signal,
+      abortController,
+      retryPolicy: { retry, retryDelay, onRetry, shouldRetry },
+      execute: (opts) => this.http.request<T>({ ...opts, url, method }),
+      // Per attempt, so onRetry / shouldRetry never see unhidden errors
+      wrapAttempt: (attempt) =>
+        attempt().catch((err) => {
+          throw hideErrorDetails(sanitizeErrorCause(err))
+        }),
+    })
   }
 
   async get<T = any>(path: string, options?: MediaWikiRestRequestOptions) {

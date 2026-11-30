@@ -197,6 +197,34 @@ describe('MediaWikiApi Core (errors)', () => {
     )
   })
 
+  it('hides sensitive headers from errors passed to REST retry callbacks', async () => {
+    const secretCookie = 'rest_session=secret-retry-cookie'
+    const seen: unknown[] = []
+    const rest = new MediaWikiRestApi({
+      baseURL: 'https://example.org/w/rest.php',
+      retry: 2,
+      shouldRetry: (err) => {
+        seen.push(err)
+        return true
+      },
+      onRetry: (err) => {
+        seen.push(err)
+      },
+      fexiosConfigs: {
+        headers: { Cookie: secretCookie },
+        fetch: async () => {
+          throw new TypeError('network down')
+        },
+      },
+    })
+
+    await expect(rest.get('/v1/page/Main_Page')).rejects.toBeDefined()
+    expect(seen.length).toBeGreaterThan(0)
+    for (const err of seen) {
+      expect(inspect(err, { depth: 10 })).not.toContain(secretCookie)
+    }
+  })
+
   it('hides sensitive headers from output on MediaWikiRestApi errors', async () => {
     const secretAuth = 'Bearer rest-secret-token'
     const secretCookie = 'rest_session=secret-rest-cookie'
