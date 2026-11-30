@@ -11,8 +11,115 @@ export enum WikiSaikouErrorCode {
   INVALID_REST_ENDPOINT = 'INVALID_REST_ENDPOINT',
 }
 
-const SENSITIVE_PARAM_KEYS = new Set(['lgpassword', 'password', 'retype'])
+const SENSITIVE_PARAM_KEYS = new Set([
+  'lgpassword',
+  'password',
+  'retype',
+  'token',
+  'lgtoken',
+])
+const SENSITIVE_HEADER_KEYS = new Set([
+  'cookie',
+  'set-cookie',
+  'authorization',
+  'proxy-authorization',
+  'user-agent',
+  'api-user-agent',
+])
 const REDACTED_VALUE = '[REDACTED]'
+
+const hasSensitiveHeader = (headers: unknown): boolean => {
+  if (!headers) return false
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    let found = false
+    headers.forEach((_, key) => {
+      if (SENSITIVE_HEADER_KEYS.has(key.toLowerCase())) found = true
+    })
+    return found
+  }
+  if (Array.isArray(headers)) {
+    return headers.some(
+      (entry) =>
+        Array.isArray(entry) &&
+        SENSITIVE_HEADER_KEYS.has(String(entry[0]).toLowerCase())
+    )
+  }
+  if (typeof headers === 'object') {
+    return Object.keys(headers as Record<string, unknown>).some((key) =>
+      SENSITIVE_HEADER_KEYS.has(key.toLowerCase())
+    )
+  }
+  return false
+}
+
+const redactSensitiveHeaders = (headers: unknown): unknown => {
+  if (!hasSensitiveHeader(headers)) return headers
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    const cloned = new Headers()
+    headers.forEach((value, key) => {
+      cloned.append(
+        key,
+        SENSITIVE_HEADER_KEYS.has(key.toLowerCase()) ? REDACTED_VALUE : value
+      )
+    })
+    return cloned
+  }
+  if (Array.isArray(headers)) {
+    return headers.map((entry) => {
+      if (
+        Array.isArray(entry) &&
+        SENSITIVE_HEADER_KEYS.has(String(entry[0]).toLowerCase())
+      ) {
+        return [entry[0], REDACTED_VALUE]
+      }
+      return entry
+    })
+  }
+  const cloned: Record<string, unknown> = {
+    ...(headers as Record<string, unknown>),
+  }
+  for (const key of Object.keys(cloned)) {
+    if (SENSITIVE_HEADER_KEYS.has(key.toLowerCase())) {
+      cloned[key] = REDACTED_VALUE
+    }
+  }
+  return cloned
+}
+
+const redactRawResponse = (raw: unknown): unknown => {
+  if (!raw || typeof raw !== 'object') return raw
+  const res = raw as {
+    status?: unknown
+    statusText?: unknown
+    ok?: unknown
+    url?: unknown
+    headers?: unknown
+  }
+  if (!hasSensitiveHeader(res.headers)) return raw
+  return {
+    status: res.status,
+    statusText: res.statusText,
+    ok: res.ok,
+    url: res.url,
+    headers: redactSensitiveHeaders(res.headers),
+  }
+}
+
+const redactResponse = (res: Record<PropertyKey, unknown>) => {
+  const rawHeaders = (res.rawResponse as { headers?: unknown } | undefined)
+    ?.headers
+  if (!hasSensitiveHeader(res.headers) && !hasSensitiveHeader(rawHeaders)) {
+    return res
+  }
+  const cloned: Record<PropertyKey, unknown> = { ...res }
+  if (res.headers !== undefined) {
+    cloned.headers = redactSensitiveHeaders(res.headers)
+  }
+  if (res.rawResponse !== undefined) {
+    cloned.rawResponse = redactRawResponse(res.rawResponse)
+  }
+  return cloned
+}
 
 const hasSensitiveKey = (container: unknown): boolean => {
   if (!container) return false
@@ -103,9 +210,13 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   if (req.query !== undefined) {
     request.query = redactSensitiveContainer(req.query)
   }
+  if (req.headers !== undefined) {
+    request.headers = redactSensitiveHeaders(req.headers)
+  }
 
   const sanitized = Object.create(Object.getPrototypeOf(ctx))
   for (const key of Reflect.ownKeys(ctx)) {
+    if (key === 'app') continue
     let value: unknown
     try {
       value = ctx[key]
@@ -116,35 +227,82 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   }
   sanitized.request = request
   sanitized.rawRequest = undefined
+  if (sanitized.rawResponse !== undefined) {
+    sanitized.rawResponse = redactRawResponse(sanitized.rawResponse)
+  }
   if ('body' in sanitized) sanitized.body = request.body
   if ('query' in sanitized) sanitized.query = request.query
+  if ('headers' in sanitized) {
+    sanitized.headers = redactSensitiveHeaders(sanitized.headers)
+  }
+  if (sanitized.response && typeof sanitized.response === 'object') {
+    sanitized.response = redactResponse(
+      sanitized.response as Record<PropertyKey, unknown>
+    )
+  }
   return sanitized
 }
 
 const isSensitiveContext = (value: unknown): boolean => {
-  const req = (value as { request?: Record<string, unknown> } | null)?.request
+  if (!value || typeof value !== 'object') return false
+  const ctx = value as {
+    request?: Record<string, unknown>
+    response?: { headers?: unknown }
+    rawResponse?: unknown
+  }
+  const req = ctx.request
+  if (!req || typeof req !== 'object') return false
   return (
-    !!req &&
-    typeof req === 'object' &&
-    (hasSensitiveKey(req.body) || hasSensitiveKey(req.query))
+    hasSensitiveKey(req.body) ||
+    hasSensitiveKey(req.query) ||
+    hasSensitiveHeader(req.headers) ||
+    req.rawRequest !== undefined ||
+    hasSensitiveHeader(ctx.response?.headers) ||
+    hasSensitiveHeader(
+      (ctx.rawResponse as { headers?: unknown } | undefined)?.headers
+    ) ||
+    'app' in ctx
   )
 }
 
 /**
- * Strip login secrets from an error cause or a thrown error.
+ * Strip credentials, tokens, cookies, and identifying headers from an error
+ * cause or a thrown error.
  * - Fexios context: returns a redacted copy.
  * - Error carrying a Fexios `context` (e.g. FexiosError on network failure):
  *   redacts that context in place and returns the same error.
  * @internal
  */
-export const sanitizeErrorCause = <T>(cause: T): T => {
+export const sanitizeErrorCause = <T>(
+  cause: T,
+  visited = new WeakSet<object>()
+): T => {
   if (!cause || typeof cause !== 'object') return cause
+  if (visited.has(cause)) return cause
+  visited.add(cause)
+
   if (cause instanceof Error) {
-    const holder = cause as Error & { context?: unknown }
+    const holder = cause as Error & {
+      context?: unknown
+      response?: unknown
+      rawResponse?: unknown
+      cause?: unknown
+    }
     if (isSensitiveContext(holder.context)) {
       holder.context = redactContext(
         holder.context as Record<PropertyKey, unknown>
       )
+    }
+    if (holder.response && typeof holder.response === 'object') {
+      holder.response = redactResponse(
+        holder.response as Record<PropertyKey, unknown>
+      )
+    }
+    if ('rawResponse' in holder && holder.rawResponse !== undefined) {
+      holder.rawResponse = redactRawResponse(holder.rawResponse)
+    }
+    if (holder.cause !== undefined) {
+      sanitizeErrorCause(holder.cause, visited)
     }
     return cause
   }

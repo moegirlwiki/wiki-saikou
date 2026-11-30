@@ -8,7 +8,11 @@ import { deepMerge, Fexios } from 'fexios'
 import type { RetryDelayOption, ShouldRetryOption } from './internals/backoff.js'
 import { inferMediaWikiEndpoint } from './internals/params.js'
 import { runWithRetryAndAbort } from './internals/retry.js'
-import { WikiSaikouError, WikiSaikouErrorCode } from './models/errors.js'
+import {
+  sanitizeErrorCause,
+  WikiSaikouError,
+  WikiSaikouErrorCode,
+} from './models/errors.js'
 
 export interface MediaWikiRestApiConfig {
   /**
@@ -118,14 +122,18 @@ export class MediaWikiRestApi {
       ? finalPath
       : finalPath.replace(/^\//, '')
 
-    return runWithRetryAndAbort({
-      options: restOptions,
-      baseFetch: this.http.baseConfigs.fetch,
-      signal,
-      abortController,
-      retryPolicy: { retry, retryDelay, onRetry, shouldRetry },
-      execute: (opts) => this.http.request<T>({ ...opts, url, method }),
-    })
+    try {
+      return await runWithRetryAndAbort({
+        options: restOptions,
+        baseFetch: this.http.baseConfigs.fetch,
+        signal,
+        abortController,
+        retryPolicy: { retry, retryDelay, onRetry, shouldRetry },
+        execute: (opts) => this.http.request<T>({ ...opts, url, method }),
+      })
+    } catch (err) {
+      throw sanitizeErrorCause(err)
+    }
   }
 
   async get<T = any>(path: string, options?: MediaWikiRestRequestOptions) {
