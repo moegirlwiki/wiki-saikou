@@ -2,7 +2,7 @@ import 'dotenv/config'
 import { inspect } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import { env } from 'process'
-import { MediaWikiApi, MediaWikiRestApi } from '@/node.js'
+import { MediaWikiApi, MediaWikiRestApi, sanitizeErrorCause } from '@/node.js'
 import {
   MOCK_API_ENDPOINT_URL,
   createMockServer,
@@ -251,5 +251,93 @@ describe('MediaWikiApi Core (errors)', () => {
     expect(inspected).not.toContain(secretAuth)
     expect(inspected).not.toContain(secretCookie)
     expect(inspected).not.toContain(secretUA)
+  })
+
+  it('redacts sensitive URL query params, JSON string bodies, and nested non-Error causes', async () => {
+    const secretUrlToken = 'secret-url-token-123'
+    const secretCentralToken = 'secret-central-auth-456'
+    const secretJsonToken = 'secret-json-token-789'
+    const secretJsonPassword = 'secret-json-password-000'
+
+    const rest = new MediaWikiRestApi({
+      baseURL: 'https://example.org/w/rest.php',
+      fexiosConfigs: {
+        fetch: async () => {
+          throw new TypeError('network down')
+        },
+      },
+    })
+
+    // 1. Sensitive query params embedded directly in URL
+    let urlErr: any
+    try {
+      await rest.get(
+        `/v1/page/Main_Page?token=${secretUrlToken}&centralauthtoken=${secretCentralToken}&format=json`
+      )
+    } catch (err) {
+      urlErr = err
+    }
+
+    expect(urlErr).toBeDefined()
+    expect(urlErr.context.request.url).not.toContain(secretUrlToken)
+    expect(urlErr.context.request.url).not.toContain(secretCentralToken)
+    expect(urlErr.context.request.url).toContain('format=json')
+    expect(urlErr.context.url).not.toContain(secretUrlToken)
+    const inspectedUrl = inspect(urlErr, { depth: 10 })
+    expect(inspectedUrl).not.toContain(secretUrlToken)
+    expect(inspectedUrl).not.toContain(secretCentralToken)
+
+    // 2. JSON string body containing sensitive fields
+    let jsonErr: any
+    try {
+      await rest.post(
+        '/v1/login',
+        JSON.stringify({
+          username: 'bot',
+          token: secretJsonToken,
+          nested: { password: secretJsonPassword },
+        }),
+        {
+          headers: { 'Content-Type': 'application/json' },
+        }
+      )
+    } catch (err) {
+      jsonErr = err
+    }
+
+    expect(jsonErr).toBeDefined()
+    const parsedRedactedBody = JSON.parse(jsonErr.context.request.body)
+    expect(parsedRedactedBody).toEqual({
+      username: 'bot',
+      token: '[REDACTED]',
+      nested: { password: '[REDACTED]' },
+    })
+    const inspectedJson = inspect(jsonErr, { depth: 10 })
+    expect(inspectedJson).not.toContain(secretJsonToken)
+    expect(inspectedJson).not.toContain(secretJsonPassword)
+
+    // 3. Error whose `cause` is a plain (non-Error) Fexios context
+    const rawContext = {
+      request: {
+        url: `https://example.org/api.php?token=${secretUrlToken}`,
+        headers: { 'X-Api-Key': 'secret-api-key' },
+        body: { centralauthtoken: secretCentralToken },
+      },
+      app: { baseConfigs: { headers: { 'User-Agent': 'SecretUA' } } },
+    }
+    const wrapperErr = new Error('outer failure', { cause: rawContext })
+    sanitizeErrorCause(wrapperErr)
+
+    const sanitizedCause = wrapperErr.cause as any
+    expect(sanitizedCause).not.toBe(rawContext)
+    expect(sanitizedCause.app).toBeUndefined()
+    expect(sanitizedCause.request.headers['X-Api-Key']).toBe('[REDACTED]')
+    expect(sanitizedCause.request.body.centralauthtoken).toBe('[REDACTED]')
+    expect(sanitizedCause.request.url).not.toContain(secretUrlToken)
+    const inspectedWrapper = inspect(wrapperErr, { depth: 10 })
+    expect(inspectedWrapper).not.toContain(secretUrlToken)
+    expect(inspectedWrapper).not.toContain(secretCentralToken)
+    expect(inspectedWrapper).not.toContain('secret-api-key')
+    expect(inspectedWrapper).not.toContain('SecretUA')
   })
 })

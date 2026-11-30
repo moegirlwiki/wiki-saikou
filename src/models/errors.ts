@@ -17,6 +17,10 @@ const SENSITIVE_PARAM_KEYS = new Set([
   'retype',
   'token',
   'lgtoken',
+  'centralauthtoken',
+  'oldpassword',
+  'newpassword',
+  'mailpassword',
 ])
 const SENSITIVE_HEADER_KEYS = new Set([
   'cookie',
@@ -25,6 +29,8 @@ const SENSITIVE_HEADER_KEYS = new Set([
   'proxy-authorization',
   'user-agent',
   'api-user-agent',
+  'x-api-key',
+  'x-csrf-token',
 ])
 const REDACTED_VALUE = '[REDACTED]'
 
@@ -86,6 +92,51 @@ const redactSensitiveHeaders = (headers: unknown): unknown => {
   return cloned
 }
 
+const hasSensitiveUrl = (url: unknown): boolean => {
+  if (typeof url !== 'string') return false
+  const qIndex = url.indexOf('?')
+  if (qIndex === -1) return false
+  const hashIndex = url.indexOf('#', qIndex)
+  const query =
+    hashIndex === -1 ? url.slice(qIndex + 1) : url.slice(qIndex + 1, hashIndex)
+  if (!query) return false
+  const params = new URLSearchParams(query)
+  for (const key of params.keys()) {
+    if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) return true
+  }
+  return false
+}
+
+const redactSensitiveUrl = (url: unknown): unknown => {
+  if (!hasSensitiveUrl(url) || typeof url !== 'string') return url
+  try {
+    const parsed = new URL(url)
+    for (const key of Array.from(new Set(parsed.searchParams.keys()))) {
+      if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
+        parsed.searchParams.set(key, REDACTED_VALUE)
+      }
+    }
+    return parsed.toString()
+  } catch {
+    const qIndex = url.indexOf('?')
+    const hashIndex = url.indexOf('#', qIndex)
+    const base = url.slice(0, qIndex)
+    const query =
+      hashIndex === -1
+        ? url.slice(qIndex + 1)
+        : url.slice(qIndex + 1, hashIndex)
+    const hash = hashIndex === -1 ? '' : url.slice(hashIndex)
+    const params = new URLSearchParams(query)
+    for (const key of Array.from(new Set(params.keys()))) {
+      if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
+        params.set(key, REDACTED_VALUE)
+      }
+    }
+    const qs = params.toString()
+    return `${base}${qs ? `?${qs}` : ''}${hash}`
+  }
+}
+
 const redactRawResponse = (raw: unknown): unknown => {
   if (!raw || typeof raw !== 'object') return raw
   const res = raw as {
@@ -95,30 +146,98 @@ const redactRawResponse = (raw: unknown): unknown => {
     url?: unknown
     headers?: unknown
   }
-  if (!hasSensitiveHeader(res.headers)) return raw
+  if (!hasSensitiveHeader(res.headers) && !hasSensitiveUrl(res.url)) return raw
   return {
     status: res.status,
     statusText: res.statusText,
     ok: res.ok,
-    url: res.url,
+    url: redactSensitiveUrl(res.url),
     headers: redactSensitiveHeaders(res.headers),
   }
 }
 
 const redactResponse = (res: Record<PropertyKey, unknown>) => {
-  const rawHeaders = (res.rawResponse as { headers?: unknown } | undefined)
-    ?.headers
-  if (!hasSensitiveHeader(res.headers) && !hasSensitiveHeader(rawHeaders)) {
+  const rawRes = res.rawResponse as
+    | { headers?: unknown; url?: unknown }
+    | undefined
+  if (
+    !hasSensitiveHeader(res.headers) &&
+    !hasSensitiveUrl(res.url) &&
+    !hasSensitiveHeader(rawRes?.headers) &&
+    !hasSensitiveUrl(rawRes?.url)
+  ) {
     return res
   }
   const cloned: Record<PropertyKey, unknown> = { ...res }
   if (res.headers !== undefined) {
     cloned.headers = redactSensitiveHeaders(res.headers)
   }
+  if (res.url !== undefined) {
+    cloned.url = redactSensitiveUrl(res.url)
+  }
   if (res.rawResponse !== undefined) {
     cloned.rawResponse = redactRawResponse(res.rawResponse)
   }
   return cloned
+}
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+const hasSensitiveObjectKey = (
+  value: unknown,
+  visited = new WeakSet<object>()
+): boolean => {
+  if (!value || typeof value !== 'object') return false
+  if (visited.has(value)) return false
+  visited.add(value)
+  if (Array.isArray(value)) {
+    return value.some((item) => hasSensitiveObjectKey(item, visited))
+  }
+  if (!isPlainRecord(value)) return false
+  return Object.entries(value).some(
+    ([key, val]) =>
+      SENSITIVE_PARAM_KEYS.has(key.toLowerCase()) ||
+      hasSensitiveObjectKey(val, visited)
+  )
+}
+
+const redactSensitiveObject = (
+  value: unknown,
+  visited = new WeakMap<object, unknown>()
+): unknown => {
+  if (!value || typeof value !== 'object') return value
+  if (visited.has(value)) return visited.get(value)
+  if (Array.isArray(value)) {
+    const arr: unknown[] = []
+    visited.set(value, arr)
+    for (const item of value) {
+      arr.push(redactSensitiveObject(item, visited))
+    }
+    return arr
+  }
+  if (!isPlainRecord(value)) return value
+  const cloned: Record<string, unknown> = {}
+  visited.set(value, cloned)
+  for (const [key, val] of Object.entries(value)) {
+    cloned[key] = SENSITIVE_PARAM_KEYS.has(key.toLowerCase())
+      ? REDACTED_VALUE
+      : redactSensitiveObject(val, visited)
+  }
+  return cloned
+}
+
+const tryParseJsonObject = (raw: string): Record<string, unknown> | null => {
+  if (!raw.trimStart().startsWith('{')) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return isPlainRecord(parsed) ? parsed : null
+  } catch {
+    return null
+  }
 }
 
 const hasSensitiveKey = (container: unknown): boolean => {
@@ -137,6 +256,8 @@ const hasSensitiveKey = (container: unknown): boolean => {
     return found
   }
   if (typeof container === 'string') {
+    const parsedJson = tryParseJsonObject(container)
+    if (parsedJson) return hasSensitiveObjectKey(parsedJson)
     const params = new URLSearchParams(container)
     for (const key of params.keys()) {
       if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) return true
@@ -144,9 +265,7 @@ const hasSensitiveKey = (container: unknown): boolean => {
     return false
   }
   if (typeof container === 'object') {
-    return Object.keys(container as Record<string, unknown>).some((key) =>
-      SENSITIVE_PARAM_KEYS.has(key.toLowerCase())
-    )
+    return hasSensitiveObjectKey(container)
   }
   return false
 }
@@ -175,6 +294,10 @@ const redactSensitiveContainer = (container: unknown): unknown => {
     return cloned
   }
   if (typeof container === 'string') {
+    const parsedJson = tryParseJsonObject(container)
+    if (parsedJson) {
+      return JSON.stringify(redactSensitiveObject(parsedJson))
+    }
     const cloned = new URLSearchParams(container)
     for (const key of Array.from(new Set(cloned.keys()))) {
       if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
@@ -183,15 +306,7 @@ const redactSensitiveContainer = (container: unknown): unknown => {
     }
     return cloned.toString()
   }
-  const cloned: Record<string, unknown> = {
-    ...(container as Record<string, unknown>),
-  }
-  for (const key of Object.keys(cloned)) {
-    if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
-      cloned[key] = REDACTED_VALUE
-    }
-  }
-  return cloned
+  return redactSensitiveObject(container)
 }
 
 /**
@@ -213,6 +328,9 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   if (req.headers !== undefined) {
     request.headers = redactSensitiveHeaders(req.headers)
   }
+  if (req.url !== undefined) {
+    request.url = redactSensitiveUrl(req.url)
+  }
 
   const sanitized = Object.create(Object.getPrototypeOf(ctx))
   for (const key of Reflect.ownKeys(ctx)) {
@@ -230,6 +348,7 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   if (sanitized.rawResponse !== undefined) {
     sanitized.rawResponse = redactRawResponse(sanitized.rawResponse)
   }
+  if ('url' in sanitized) sanitized.url = request.url
   if ('body' in sanitized) sanitized.body = request.body
   if ('query' in sanitized) sanitized.query = request.query
   if ('headers' in sanitized) {
@@ -246,21 +365,27 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
 const isSensitiveContext = (value: unknown): boolean => {
   if (!value || typeof value !== 'object') return false
   const ctx = value as {
+    url?: unknown
     request?: Record<string, unknown>
-    response?: { headers?: unknown }
+    response?: { headers?: unknown; url?: unknown }
     rawResponse?: unknown
   }
   const req = ctx.request
   if (!req || typeof req !== 'object') return false
+  const rawRes = ctx.rawResponse as
+    | { headers?: unknown; url?: unknown }
+    | undefined
   return (
     hasSensitiveKey(req.body) ||
     hasSensitiveKey(req.query) ||
     hasSensitiveHeader(req.headers) ||
+    hasSensitiveUrl(req.url) ||
+    hasSensitiveUrl(ctx.url) ||
     req.rawRequest !== undefined ||
     hasSensitiveHeader(ctx.response?.headers) ||
-    hasSensitiveHeader(
-      (ctx.rawResponse as { headers?: unknown } | undefined)?.headers
-    ) ||
+    hasSensitiveUrl(ctx.response?.url) ||
+    hasSensitiveHeader(rawRes?.headers) ||
+    hasSensitiveUrl(rawRes?.url) ||
     'app' in ctx
   )
 }
@@ -302,7 +427,14 @@ export const sanitizeErrorCause = <T>(
       holder.rawResponse = redactRawResponse(holder.rawResponse)
     }
     if (holder.cause !== undefined) {
-      sanitizeErrorCause(holder.cause, visited)
+      const sanitizedCause = sanitizeErrorCause(holder.cause, visited)
+      if (sanitizedCause !== holder.cause) {
+        try {
+          holder.cause = sanitizedCause
+        } catch {
+          // ignore non-writable cause property
+        }
+      }
     }
     return cause
   }
