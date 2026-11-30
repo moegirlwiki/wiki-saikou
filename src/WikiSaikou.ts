@@ -7,6 +7,7 @@ import { FexiosQueryBuilder } from 'fexios'
 import { createFexiosSaikou, type FexiosSaikou } from './models/FexiosSaikou.js'
 import {
   MediaWikiApiError,
+  hideErrorDetails,
   sanitizeErrorCause,
   WikiSaikouError,
   WikiSaikouErrorCode,
@@ -234,7 +235,7 @@ export class WikiSaikouCore {
         )
       }
       // FexiosError (e.g. network failure) carries the request ctx unredacted
-      throw sanitizeErrorCause(err)
+      throw hideErrorDetails(sanitizeErrorCause(err))
     }
   }
 

@@ -8,7 +8,12 @@ import { deepMerge, Fexios } from 'fexios'
 import type { RetryDelayOption, ShouldRetryOption } from './internals/backoff.js'
 import { inferMediaWikiEndpoint } from './internals/params.js'
 import { runWithRetryAndAbort } from './internals/retry.js'
-import { WikiSaikouError, WikiSaikouErrorCode } from './models/errors.js'
+import {
+  hideErrorDetails,
+  sanitizeErrorCause,
+  WikiSaikouError,
+  WikiSaikouErrorCode,
+} from './models/errors.js'
 
 export interface MediaWikiRestApiConfig {
   /**
@@ -125,6 +130,11 @@ export class MediaWikiRestApi {
       abortController,
       retryPolicy: { retry, retryDelay, onRetry, shouldRetry },
       execute: (opts) => this.http.request<T>({ ...opts, url, method }),
+      // Per attempt, so onRetry / shouldRetry never see unhidden errors
+      wrapAttempt: (attempt) =>
+        attempt().catch((err) => {
+          throw hideErrorDetails(sanitizeErrorCause(err))
+        }),
     })
   }
 

@@ -11,8 +11,123 @@ export enum WikiSaikouErrorCode {
   INVALID_REST_ENDPOINT = 'INVALID_REST_ENDPOINT',
 }
 
-const SENSITIVE_PARAM_KEYS = new Set(['lgpassword', 'password', 'retype'])
+const SENSITIVE_PARAM_KEYS = new Set([
+  'lgpassword',
+  'password',
+  'retype',
+  'token',
+  'lgtoken',
+  'logintoken',
+  'centralauthtoken',
+  'oldpassword',
+  'newpassword',
+  'mailpassword',
+])
 const REDACTED_VALUE = '[REDACTED]'
+
+const hasSensitiveUrl = (url: unknown): boolean => {
+  if (typeof url !== 'string') return false
+  const qIndex = url.indexOf('?')
+  if (qIndex === -1) return false
+  const hashIndex = url.indexOf('#', qIndex)
+  const query =
+    hashIndex === -1 ? url.slice(qIndex + 1) : url.slice(qIndex + 1, hashIndex)
+  if (!query) return false
+  const params = new URLSearchParams(query)
+  for (const key of params.keys()) {
+    if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) return true
+  }
+  return false
+}
+
+const redactSensitiveUrl = (url: unknown): unknown => {
+  if (!hasSensitiveUrl(url) || typeof url !== 'string') return url
+  try {
+    const parsed = new URL(url)
+    for (const key of Array.from(new Set(parsed.searchParams.keys()))) {
+      if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
+        parsed.searchParams.set(key, REDACTED_VALUE)
+      }
+    }
+    return parsed.toString()
+  } catch {
+    const qIndex = url.indexOf('?')
+    const hashIndex = url.indexOf('#', qIndex)
+    const base = url.slice(0, qIndex)
+    const query =
+      hashIndex === -1
+        ? url.slice(qIndex + 1)
+        : url.slice(qIndex + 1, hashIndex)
+    const hash = hashIndex === -1 ? '' : url.slice(hashIndex)
+    const params = new URLSearchParams(query)
+    for (const key of Array.from(new Set(params.keys()))) {
+      if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
+        params.set(key, REDACTED_VALUE)
+      }
+    }
+    const qs = params.toString()
+    return `${base}${qs ? `?${qs}` : ''}${hash}`
+  }
+}
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+const hasSensitiveObjectKey = (
+  value: unknown,
+  visited = new WeakSet<object>()
+): boolean => {
+  if (!value || typeof value !== 'object') return false
+  if (visited.has(value)) return false
+  visited.add(value)
+  if (Array.isArray(value)) {
+    return value.some((item) => hasSensitiveObjectKey(item, visited))
+  }
+  if (!isPlainRecord(value)) return false
+  return Object.entries(value).some(
+    ([key, val]) =>
+      SENSITIVE_PARAM_KEYS.has(key.toLowerCase()) ||
+      hasSensitiveObjectKey(val, visited)
+  )
+}
+
+const redactSensitiveObject = (
+  value: unknown,
+  visited = new WeakMap<object, unknown>()
+): unknown => {
+  if (!value || typeof value !== 'object') return value
+  if (visited.has(value)) return visited.get(value)
+  if (Array.isArray(value)) {
+    const arr: unknown[] = []
+    visited.set(value, arr)
+    for (const item of value) {
+      arr.push(redactSensitiveObject(item, visited))
+    }
+    return arr
+  }
+  if (!isPlainRecord(value)) return value
+  const cloned: Record<string, unknown> = {}
+  visited.set(value, cloned)
+  for (const [key, val] of Object.entries(value)) {
+    cloned[key] = SENSITIVE_PARAM_KEYS.has(key.toLowerCase())
+      ? REDACTED_VALUE
+      : redactSensitiveObject(val, visited)
+  }
+  return cloned
+}
+
+const tryParseJsonObject = (raw: string): Record<string, unknown> | null => {
+  if (!raw.trimStart().startsWith('{')) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return isPlainRecord(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
 
 const hasSensitiveKey = (container: unknown): boolean => {
   if (!container) return false
@@ -30,6 +145,8 @@ const hasSensitiveKey = (container: unknown): boolean => {
     return found
   }
   if (typeof container === 'string') {
+    const parsedJson = tryParseJsonObject(container)
+    if (parsedJson) return hasSensitiveObjectKey(parsedJson)
     const params = new URLSearchParams(container)
     for (const key of params.keys()) {
       if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) return true
@@ -37,9 +154,7 @@ const hasSensitiveKey = (container: unknown): boolean => {
     return false
   }
   if (typeof container === 'object') {
-    return Object.keys(container as Record<string, unknown>).some((key) =>
-      SENSITIVE_PARAM_KEYS.has(key.toLowerCase())
-    )
+    return hasSensitiveObjectKey(container)
   }
   return false
 }
@@ -68,6 +183,10 @@ const redactSensitiveContainer = (container: unknown): unknown => {
     return cloned
   }
   if (typeof container === 'string') {
+    const parsedJson = tryParseJsonObject(container)
+    if (parsedJson) {
+      return JSON.stringify(redactSensitiveObject(parsedJson))
+    }
     const cloned = new URLSearchParams(container)
     for (const key of Array.from(new Set(cloned.keys()))) {
       if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
@@ -76,15 +195,7 @@ const redactSensitiveContainer = (container: unknown): unknown => {
     }
     return cloned.toString()
   }
-  const cloned: Record<string, unknown> = {
-    ...(container as Record<string, unknown>),
-  }
-  for (const key of Object.keys(cloned)) {
-    if (SENSITIVE_PARAM_KEYS.has(key.toLowerCase())) {
-      cloned[key] = REDACTED_VALUE
-    }
-  }
-  return cloned
+  return redactSensitiveObject(container)
 }
 
 /**
@@ -103,6 +214,9 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   if (req.query !== undefined) {
     request.query = redactSensitiveContainer(req.query)
   }
+  if (req.url !== undefined) {
+    request.url = redactSensitiveUrl(req.url)
+  }
 
   const sanitized = Object.create(Object.getPrototypeOf(ctx))
   for (const key of Reflect.ownKeys(ctx)) {
@@ -116,40 +230,111 @@ const redactContext = (ctx: Record<PropertyKey, unknown>) => {
   }
   sanitized.request = request
   sanitized.rawRequest = undefined
+  if ('url' in sanitized) sanitized.url = request.url
   if ('body' in sanitized) sanitized.body = request.body
   if ('query' in sanitized) sanitized.query = request.query
   return sanitized
 }
 
 const isSensitiveContext = (value: unknown): boolean => {
-  const req = (value as { request?: Record<string, unknown> } | null)?.request
+  if (!value || typeof value !== 'object') return false
+  const ctx = value as { url?: unknown; request?: Record<string, unknown> }
+  const req = ctx.request
+  if (!req || typeof req !== 'object') return false
   return (
-    !!req &&
-    typeof req === 'object' &&
-    (hasSensitiveKey(req.body) || hasSensitiveKey(req.query))
+    hasSensitiveKey(req.body) ||
+    hasSensitiveKey(req.query) ||
+    hasSensitiveUrl(req.url) ||
+    hasSensitiveUrl(ctx.url)
   )
 }
 
 /**
- * Strip login secrets from an error cause or a thrown error.
+ * Strip credential params (passwords, tokens) from an error cause or a thrown
+ * error. Headers such as Cookie are kept intact and hidden from output by
+ * `hideErrorDetails` instead.
  * - Fexios context: returns a redacted copy.
  * - Error carrying a Fexios `context` (e.g. FexiosError on network failure):
  *   redacts that context in place and returns the same error.
  * @internal
  */
-export const sanitizeErrorCause = <T>(cause: T): T => {
+export const sanitizeErrorCause = <T>(
+  cause: T,
+  visited = new WeakSet<object>()
+): T => {
   if (!cause || typeof cause !== 'object') return cause
+  if (visited.has(cause)) return cause
+  visited.add(cause)
+
   if (cause instanceof Error) {
-    const holder = cause as Error & { context?: unknown }
+    const holder = cause as Error & { context?: unknown; cause?: unknown }
     if (isSensitiveContext(holder.context)) {
       holder.context = redactContext(
         holder.context as Record<PropertyKey, unknown>
       )
     }
+    if (holder.cause !== undefined) {
+      const sanitizedCause = sanitizeErrorCause(holder.cause, visited)
+      if (sanitizedCause !== holder.cause) {
+        try {
+          holder.cause = sanitizedCause
+        } catch {
+          // ignore non-writable cause property
+        }
+      }
+    }
     return cause
   }
   if (!isSensitiveContext(cause)) return cause
   return redactContext(cause as Record<PropertyKey, unknown>) as T
+}
+
+// Request/response details stay readable on errors (err.context, err.response,
+// err.cause) but are kept out of console and JSON output: they carry Cookie,
+// Authorization and Set-Cookie headers. Hide them, do not redact them, so a
+// deliberate read still works for debugging.
+const HIDDEN_ERROR_KEYS = ['context', 'response', 'cause'] as const
+const INSPECT_CUSTOM: unique symbol = Symbol.for(
+  'nodejs.util.inspect.custom'
+) as any
+
+/**
+ * Make request/response-carrying properties of an error non-enumerable,
+ * so `console.log(err)` and `JSON.stringify(err)` skip them.
+ * @internal
+ */
+export const hideErrorDetails = <T>(err: T): T => {
+  if (!(err instanceof Error)) return err
+  for (const key of HIDDEN_ERROR_KEYS) {
+    const desc = Object.getOwnPropertyDescriptor(err, key)
+    if (desc?.enumerable) {
+      Object.defineProperty(err, key, { ...desc, enumerable: false })
+    }
+  }
+  return err
+}
+
+const summarizeContext = (ctx: any) => ({
+  method: ctx?.request?.method,
+  url: ctx?.request?.url,
+  status: ctx?.response?.status ?? ctx?.rawResponse?.status,
+})
+
+// Node prints `cause` even when it is non-enumerable, so a Fexios context
+// cause is shown as a summary. Must stay a prototype method: Object.assign
+// below would copy an own-property hook and recurse.
+function inspectWithContextSummary(this: Error & { cause?: unknown }) {
+  const { cause } = this
+  if (!cause || typeof cause !== 'object' || cause instanceof Error) return this
+  const shown = Object.assign(new Error(this.message), this)
+  shown.stack = this.stack
+  Object.defineProperty(shown, 'cause', {
+    value: summarizeContext(cause),
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  })
+  return shown
 }
 
 /**
@@ -166,7 +351,11 @@ export class WikiSaikouError extends Error {
     cause?: unknown
   ) {
     super(message)
-    this.cause = sanitizeErrorCause(cause)
+    this.cause = hideErrorDetails(sanitizeErrorCause(cause))
+    hideErrorDetails(this)
+  }
+  [INSPECT_CUSTOM]() {
+    return inspectWithContextSummary.call(this)
   }
   static is(
     data?: unknown,
@@ -193,7 +382,8 @@ export class MediaWikiApiError extends Error {
     cause?: FexiosFinalContext
   ) {
     super()
-    this.cause = sanitizeErrorCause(cause)
+    this.cause = hideErrorDetails(sanitizeErrorCause(cause))
+    hideErrorDetails(this)
     this.errors = MediaWikiApiError.normalizeErrors(errors)
     this.message = this.errors
       .map((error) => error.text)
@@ -214,6 +404,9 @@ export class MediaWikiApiError extends Error {
   }
   toString() {
     return `[${this.name} ${this.code}]`
+  }
+  [INSPECT_CUSTOM]() {
+    return inspectWithContextSummary.call(this)
   }
   static is(data?: unknown): data is MediaWikiApiError {
     return data instanceof this
