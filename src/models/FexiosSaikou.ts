@@ -184,13 +184,13 @@ export function createFexiosSaikou(
     const tokens = data?.query?.tokens
     if (tokens && typeof tokens === 'object') {
       for (const [type, token] of Object.entries(tokens)) {
-        if (typeof token === 'string') {
+        if (typeof token === 'string' && token.length > 0) {
           instance._tokens.set(type.replace(/token$/i, '').toLowerCase(), token)
         }
       }
     }
     const loginToken = data?.login?.token
-    if (typeof loginToken === 'string') {
+    if (typeof loginToken === 'string' && loginToken.length > 0) {
       instance._tokens.set('login', loginToken)
     }
     return ctx
