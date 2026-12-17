@@ -1,6 +1,7 @@
 import type { FexiosFinalContext } from 'fexios'
 import type { FexiosSaikou } from '../models/FexiosSaikou.js'
 import { SKIP_TOKEN_STORE } from '../models/FexiosSaikou.js'
+import { WikiSaikouError, WikiSaikouErrorCode } from '../models/errors.js'
 import type { MwApiResponse, MwTokenName } from '../types.js'
 import { createAbortError, raceWithSignal } from './abort.js'
 
@@ -87,11 +88,14 @@ export class TokenManager {
           const matched = Object.entries(tokens).find(
             ([k]) => k.replace(/token$/i, '').toLowerCase() === type
           )
-          if (typeof matched?.[1] === 'string') {
+          if (typeof matched?.[1] === 'string' && matched[1].length > 0) {
             return matched[1]
           }
         }
-        return this.cache.get(type)!
+        throw new WikiSaikouError(
+          WikiSaikouErrorCode.TOKEN_NOT_FOUND,
+          `MediaWiki did not return the requested ${type} token`
+        )
       })
       .finally(() => {
         if (map.get(type) === pending) {

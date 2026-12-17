@@ -249,10 +249,13 @@ export class WikiSaikouCore {
     types: MwTokenName[] = ['csrf'],
     options?: WikiSaikouRequestOptions
   ) {
-    this.config.fexiosConfigs.credentials = 'include'
     return this.get<{ query: { tokens: Record<MwTokenName, string> } }>(
       { action: 'query', meta: 'tokens', type: types },
-      options
+      {
+        ...options,
+        credentials:
+          options?.credentials ?? this.config.fexiosConfigs.credentials ?? 'include',
+      }
     )
   }
 

@@ -1,7 +1,7 @@
 import 'dotenv/config'
 import { describe, expect, it } from 'vitest'
 import { env } from 'process'
-import { MediaWikiApi, WikiSaikouError } from '@/node.js'
+import { MediaWikiApi, WikiSaikouError, WikiSaikouErrorCode } from '@/node.js'
 import {
   MOCK_API_ENDPOINT_URL,
   MOCK_MW_USERNAME,
@@ -225,5 +225,109 @@ describe('Tokens (badtoken auto refresh)', () => {
     expect(err.name).to.equal('FexiosError')
     expect(err.context.request.body.get('lgpassword')).to.equal('[REDACTED]')
     expect(err.context.rawRequest).to.equal(undefined)
+  })
+})
+
+describe('Token acquisition', () => {
+  const baseURL = 'https://wiki-saikou.test/api.php'
+  const tokenResponse = { query: { tokens: { csrftoken: 'csrf-test' } } }
+  const json = (data: object) =>
+    new Response(JSON.stringify(data), {
+      headers: { 'Content-Type': 'application/json' },
+    })
+
+  it.each([undefined, 'omit', 'same-origin'] as const)(
+    'keeps token credentials scoped to the request (configured %s)',
+    async (credentials) => {
+      const seen: RequestCredentials[] = []
+      const api = new MediaWikiApi({
+        baseURL,
+        fexiosConfigs: {
+          credentials,
+          fetch: async (input, init) => {
+            const request = new Request(input, init)
+            seen.push(request.credentials)
+            return json(
+              new URL(request.url).searchParams.get('meta') === 'tokens'
+                ? tokenResponse
+                : { query: {} }
+            )
+          },
+        },
+      })
+      const initial = api.config.fexiosConfigs.credentials
+      await api.get({ meta: 'siteinfo' })
+      await api.getToken('csrf')
+      await api.get({ meta: 'siteinfo' })
+      await api.fetchTokens(['csrf'], { credentials: 'omit' })
+      expect(seen).toHaveLength(4)
+      expect(seen[1]).toBe(credentials ?? 'include')
+      expect(seen[2]).toBe(seen[0])
+      expect(seen[3]).toBe('omit')
+      expect(api.config.fexiosConfigs.credentials).toBe(initial)
+    }
+  )
+
+  it.each([
+    {},
+    { query: { tokens: { logintoken: 'other' } } },
+    { query: { tokens: { csrftoken: '' } } },
+  ])(
+    'rejects a response without a usable CSRF token before posting (%j)',
+    async (invalidResponse) => {
+      const methods: string[] = []
+      let valid = false
+      const api = new MediaWikiApi({
+        baseURL,
+        fexiosConfigs: {
+          fetch: async (input, init) => {
+            methods.push(new Request(input, init).method)
+            return json(valid ? tokenResponse : invalidResponse)
+          },
+        },
+      })
+      const requests = [
+        api.postWithToken('csrf', { action: 'edit' }),
+        api.getToken('csrf'),
+      ]
+      await Promise.all(
+        requests.map((request) =>
+          expect(request).rejects.toMatchObject({
+            code: WikiSaikouErrorCode.TOKEN_NOT_FOUND,
+            message: expect.stringContaining('csrf'),
+          })
+        )
+      )
+      expect(methods).toEqual(['GET'])
+      expect(api.tokens.has('csrf')).toBe(false)
+      valid = true
+      await expect(api.getToken('csrf')).resolves.toBe('csrf-test')
+      expect(api.tokens.get('csrf')).toBe('csrf-test')
+      expect(methods).toEqual(['GET', 'GET'])
+    }
+  )
+
+  it('does not overwrite cached tokens with empty strings', async () => {
+    let empty = false
+    const api = new MediaWikiApi({
+      baseURL,
+      fexiosConfigs: {
+        fetch: async () =>
+          json(
+            empty
+              ? { query: { tokens: { csrftoken: '' } }, login: { token: '' } }
+              : {
+                  query: {
+                    tokens: { csrftoken: 'cached-csrf', logintoken: 'cached-login' },
+                  },
+                }
+          ),
+      },
+    })
+    await api.fetchTokens(['csrf', 'login'])
+    empty = true
+    await api.fetchTokens(['csrf', 'login'])
+    expect(api.tokens.get('csrf')).toBe('cached-csrf')
+    expect(api.tokens.get('login')).toBe('cached-login')
   })
 })
